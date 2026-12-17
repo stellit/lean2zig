@@ -1,0 +1,11 @@
+name = "lean2zig"
+version = "0.1.0"
+defaultTargets = ["lean2zig"]
+
+[[lean_lib]]
+name = "Lean2Zig"
+
+[[lean_exe]]
+name = "lean2zig"
+root = "Lean2Zig.Main"
+supportInterpreter = true

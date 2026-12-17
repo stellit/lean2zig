@@ -1,0 +1,12 @@
+# Lean / Lake build artifacts
+.lake/
+
+# Zig build caches and outputs
+.zig-cache/
+zig-out/
+
+# Generated test projects and differential test outputs
+tests/out/
+
+# Local review notes
+code_review.md
