@@ -24,6 +24,10 @@ pub const registerResetCallback = object.registerResetCallback;
 pub const setStdoutHook = object.setStdoutHook;
 pub const setStderrHook = object.setStderrHook;
 pub const setPanicHook = object.setPanicHook;
+/// Root-file safety-panic namespace: put `pub const panic = rt.panic;` in the root source file.
+/// Required for Debug/ReleaseSafe builds on iOS/tvOS/visionOS/watchOS (Zig 0.17 std bug); identical
+/// to Zig's default handler on all other targets. Generated `generated.zig` already re-exports it.
+pub const panic = object.panic;
 pub const captureStart = object.captureStart;
 pub const captureStop = object.captureStop;
 pub const capturedStdout = object.capturedStdout;

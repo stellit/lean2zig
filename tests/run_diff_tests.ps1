@@ -237,6 +237,13 @@ foreach ($libName in @("06_wasm_library", "08_c_abi_string")) {
             $wasmSz = (Get-Item "zig-out\bin\lean_app.wasm").Length
             Pass "$libName wasm32-freestanding ($wasmSz bytes)"
         } else { Fail "$libName wasm32-freestanding:`n$($rW.Output)" }
+        # iOS family: Zig 0.17's default panic handler and std.Io.Threaded do not compile there;
+        # the runtime writes via std.c.write and generated.zig re-exports `rt.panic` (safety builds).
+        foreach ($iosCfg in @(@("aarch64-ios", "ReleaseSafe"), @("aarch64-ios-simulator", "Debug"))) {
+            $iosTarget = $iosCfg[0]; $iosMode = $iosCfg[1]
+            $rI = Invoke-Native $zig @("build", "-Dtarget=$iosTarget", "-Doptimize=$iosMode", "-p", "zig-out-$iosTarget-$iosMode")
+            if ($rI.ExitCode -eq 0) { Pass "$libName $iosTarget $iosMode staticlib" } else { Fail "$libName $iosTarget $iosMode staticlib:`n$($rI.Output)" }
+        }
         Pop-Location
     } else {
         Fail "$libName lean2zig failed:`n$($rLib.Output)"

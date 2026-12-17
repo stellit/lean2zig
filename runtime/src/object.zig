@@ -168,6 +168,10 @@ else
 fn defaultAllocator() std.mem.Allocator {
     if (builtin.target.cpu.arch == .wasm32) {
         return std.heap.wasm_allocator;
+    } else if (use_raw_fd_write) {
+        // iOS family always links libSystem. Its malloc avoids the PageAllocator `mmap` path, whose
+        // Debug-mode `unexpectedErrno` tracing reaches `std.Io.Threaded` (does not compile there).
+        return std.heap.c_allocator;
     } else if (builtin.single_threaded) {
         return g_st_gpa.allocator();
     } else {
@@ -277,19 +281,67 @@ pub fn setPanicHook(hook: ?PanicHook) void {
     g_panic_hook = hook;
 }
 
+/// Zig 0.17 `std.Io.Threaded` does not compile for the embedded Darwin targets
+/// (iOS / tvOS / visionOS / watchOS: its `NullFile` struct has no `fd` field there), so any
+/// reference to it breaks the whole build. These targets always link libSystem, so the runtime
+/// writes to the raw file descriptor via `std.c.write` instead.
+pub const use_raw_fd_write = switch (builtin.target.os.tag) {
+    .ios, .tvos, .visionos, .watchos => true,
+    else => false,
+};
+
+fn rawFdPanic(msg: []const u8, ra: ?usize) noreturn {
+    @branchHint(.cold);
+    _ = ra;
+    writeRawFd(2, "panic: ");
+    writeRawFd(2, msg);
+    writeRawFd(2, "\n");
+    std.c.abort();
+}
+
+/// Zig safety-panic namespace for the **root** source file (`pub const panic = rt.panic;`).
+///
+/// Zig 0.17's default panic handler reaches `std.Io.Threaded` through `std.Options.debug_io`, which
+/// does not compile for iOS / tvOS / visionOS / watchOS. Any Debug or ReleaseSafe build for those
+/// targets therefore fails unless the root file overrides `panic`. On those targets this namespace
+/// prints `panic: <msg>` to fd 2 and aborts. On every other target it selects exactly what
+/// `std.lang.panic` would select by default, so behaviour is unchanged there.
+pub const panic: type = if (use_raw_fd_write)
+    std.debug.FullPanic(rawFdPanic)
+else switch (builtin.zig_backend) {
+    .stage2_loongarch, .stage2_powerpc, .stage2_riscv64 => std.debug.simple_panic,
+    else => std.debug.FullPanic(std.debug.defaultPanic),
+};
+
+fn writeRawFd(fd: std.c.fd_t, msg: []const u8) void {
+    var rest = msg;
+    while (rest.len > 0) {
+        const n = std.c.write(fd, rest.ptr, rest.len);
+        if (n <= 0) return;
+        rest = rest[@intCast(n)..];
+    }
+}
+
+fn writeOsStream(comptime is_stderr: bool, msg: []const u8) void {
+    if (builtin.target.cpu.arch == .wasm32) return;
+    if (use_raw_fd_write) {
+        writeRawFd(if (is_stderr) 2 else 1, msg);
+        return;
+    }
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var buf: [256]u8 = undefined;
+    // Must use streaming mode so redirected regular files append at OS cursor instead of offset 0.
+    var w = (if (is_stderr) std.Io.File.stderr() else std.Io.File.stdout()).writerStreaming(io, &buf);
+    w.interface.writeAll(msg) catch {};
+    w.interface.flush() catch {};
+}
+
 pub fn writeStderr(msg: []const u8) void {
     if (g_stderr_hook) |hook| {
         hook(msg);
         return;
     }
-    if (builtin.target.cpu.arch != .wasm32) {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        var buf: [256]u8 = undefined;
-        // Must use streaming mode so redirected regular files append at OS cursor instead of offset 0.
-        var w = std.Io.File.stderr().writerStreaming(io, &buf);
-        w.interface.writeAll(msg) catch {};
-        w.interface.flush() catch {};
-    }
+    writeOsStream(true, msg);
 }
 
 pub fn writeStdout(msg: []const u8) void {
@@ -297,14 +349,7 @@ pub fn writeStdout(msg: []const u8) void {
         hook(msg);
         return;
     }
-    if (builtin.target.cpu.arch != .wasm32) {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        var buf: [256]u8 = undefined;
-        // Must use streaming mode so redirected regular files append at OS cursor instead of offset 0.
-        var w = std.Io.File.stdout().writerStreaming(io, &buf);
-        w.interface.writeAll(msg) catch {};
-        w.interface.flush() catch {};
-    }
+    writeOsStream(false, msg);
 }
 
 pub fn panicInternal(msg: []const u8) noreturn {

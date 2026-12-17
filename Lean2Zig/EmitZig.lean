@@ -1051,6 +1051,10 @@ def emitZigModule (env : Environment) (prog : CollectedProgram) (roots : Array N
     emitLn "// Note: Tier-1 runtime is single-threaded; serialize host FFI calls if invoked across threads."
     emitLn "const builtin = @import(\"builtin\");"
     emitLn "const rt = @import(\"lean_rt\");"
+    emitLn "// Safety-panic handler when this file is the root module (library / wasm builds). Needed on"
+    emitLn "// iOS-family targets (Zig 0.17 default handler does not compile there); identical to the default"
+    emitLn "// elsewhere. Ignored when this module is imported by another root (that root should do the same)."
+    emitLn "pub const panic = rt.panic;"
     emitBlank
     for d in prog.fdecls do
       emitFDecl d

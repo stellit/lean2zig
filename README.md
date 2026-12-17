@@ -48,6 +48,10 @@
 * **模块初始化语义与失败重试**：`initModule() bool`（幂等，由 `leanMain` 和 `lean_rt_initialize` 自动调用）会立即按依赖顺序执行所有可达的 `@[init]` / `initialize` 初始化器。若任一初始化器抛出 `IO.Error`，会打印 `uncaught exception: <IO.Error.toString>` 并进入**失败粘滞态**（`g_module_init_failed = true`），后续重复调用 `initModule()` / `lean_rt_initialize()` 会直接返回 `false` / `1`，**绝不重复执行已经成功的部分副作用初始化器**；若宿主需要重试初始化，必须先调用 `lean_rt_finalize()`（即 `rt.deinit()`）清理并重置全部状态后再调用 `lean_rt_initialize()`。无副作用的闭项常量（`_closed_*`）保持按需惰性初始化并在 `rt.deinit()` 时统一回收。
   * 注：`lean --run` 解释器不执行当前源文件的 `initialize` 块，而 `lean2zig` 与官方编译版 Lean 行为一致；涉及 `initialize` 语义的测试应直接验证编译产物或与 `lean -c` + `leanc` 编译版对照。
 * **Zig 宿主直接集成**：若宿主本身也是 Zig 工程，无需经由 C ABI，可直接在 `build.zig` 中导入 `lean_rt` 与 `generated` 模块并调用 `gen.initModule()` 与 `gen.l_<函数名>`，零封送开销。
+* **iOS 系列目标（iOS / tvOS / visionOS / watchOS）**：Zig 0.17.0 标准库的 `std.Io.Threaded` 在这些目标上编译不过（`NullFile` 没有 `fd` 字段），而 Zig 默认的安全 panic 处理函数会经 `std.Options.debug_io` 引用它，所以任何 Debug / ReleaseSafe 构建都会失败。
+  * Runtime 在这些目标上改用 `std.c.write` 直接写 fd 1/2，不再引用 `std.Io.Threaded`；
+  * `lean_rt` 提供根文件用的 panic 命名空间 `rt.panic`：在 iOS 系列目标上把 `panic: <msg>` 写到 fd 2 后 `abort()`，在其他目标上与 Zig 默认选择完全相同；
+  * 生成的 `generated.zig` 已自带 `pub const panic = rt.panic;`（库模式与 wasm 下它就是根文件）；**若由 Zig 宿主作根文件导入 `generated`，宿主根文件也要加这一行**（宿主自己的代码也不能在 iOS 上引用 `std.Io.Threaded`）。
 * **不支持的档位 2 原语**：不包含多线程 `Task` 调度器、`libuv` 异步网络/文件 IO 与 `OpenSSL`；默认模式下 CLI 遇到未映射或已标记为档位 2 的原语会列出原因并直接以退出码 2 中止，不写出任何目标工程文件（若以库方式直接调用 `emitZigModule` 且 `allowStubExterns := false`，则会在对应调用点生成 `@compileError`）。
 
 ---
