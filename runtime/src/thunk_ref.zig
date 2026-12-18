@@ -1,8 +1,19 @@
+const std = @import("std");
+const builtin = @import("builtin");
 const obj = @import("object.zig");
 const rc = @import("rc.zig");
 const closure = @import("closure.zig");
 
 const Obj = obj.Obj;
+
+inline fn backoff(spins: *usize) void {
+    spins.* += 1;
+    if (spins.* < 64) {
+        std.atomic.spinLoopHint();
+    } else {
+        std.Thread.yield() catch std.atomic.spinLoopHint();
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Thunk (tag_thunk = 251)
@@ -37,19 +48,56 @@ pub fn thunkPure(v: Obj) Obj {
 }
 
 /// Borrowed Thunk.get -> returns borrowed result (matches `lean_thunk_get`).
+/// Persistent (`rc == 0`) and multi-threaded (`rc < 0`) thunks synchronize first evaluation
+/// via per-thunk CAS on `th.closure` (sentinel `1`), so nested thunks never deadlock and
+/// fast-path reads are a single acquire load.
 pub fn thunkGet(t: Obj) Obj {
     const th = obj.toThunk(t);
-    if (th.value == 0) {
-        const cl_obj: Obj = @enumFromInt(th.closure);
-        // Keep closure alive if thunk is persistent (already rc=0).
-        const val = closure.apply1(cl_obj, obj.box(0));
-        if (rc.isPersistent(t)) {
-            rc.markPersistent(val);
+    const rc_val = rc.readRc(obj.toPtr(t));
+    if (builtin.single_threaded or rc_val > 0) {
+        if (th.value == 0) {
+            const cl_obj: Obj = @enumFromInt(th.closure);
+            const val = closure.apply1(cl_obj, obj.box(0));
+            if (rc.isPersistentRc(rc_val)) {
+                rc.markPersistent(val);
+            } else if (rc_val < 0) {
+                rc.markMultiThreaded(val);
+            }
+            th.value = @intFromEnum(val);
+            th.closure = 0;
         }
-        th.value = @intFromEnum(val);
-        th.closure = 0;
+        return @enumFromInt(th.value);
     }
-    return @enumFromInt(th.value);
+
+    const fast = @atomicLoad(usize, &th.value, .acquire);
+    if (fast != 0) return @enumFromInt(fast);
+
+    var spins: usize = 0;
+    while (true) {
+        const v = @atomicLoad(usize, &th.value, .acquire);
+        if (v != 0) return @enumFromInt(v);
+
+        const c = @atomicLoad(usize, &th.closure, .acquire);
+        if (c == 0) continue;
+        if (c == 1) {
+            backoff(&spins);
+            continue;
+        }
+        if (@cmpxchgStrong(usize, &th.closure, c, 1, .acquire, .acquire) == null) {
+            // Won exclusive evaluation of this shared thunk.
+            const val = closure.apply1(@enumFromInt(c), obj.box(0));
+            // Re-read rc in case the thunk was promoted to persistent while evaluating.
+            if (rc.isPersistentRc(rc.readRc(obj.toPtr(t)))) {
+                rc.markPersistent(val);
+            } else {
+                rc.markMultiThreaded(val);
+            }
+            const val_bits = @intFromEnum(val);
+            @atomicStore(usize, &th.value, val_bits, .release);
+            @atomicStore(usize, &th.closure, 0, .release);
+            return val;
+        }
+    }
 }
 
 /// Borrowed Thunk.get -> returns owned result (matches `lean_thunk_get_own`).
@@ -60,9 +108,12 @@ pub fn thunkGetOwn(t: Obj) Obj {
 }
 
 // ---------------------------------------------------------------------------
-// ST.Ref (tag_ref = 253)
-// Note: In Lean 4.35.0, BaseIO/ST void world tokens are erased in IR!
-// So `lean_st_mk_ref(a)` takes 1 arg (or 2 when un-erased via extern wrapper).
+// ST.Ref / IO.Ref (tag_ref = 253)
+// - Local ST.Ref (`rc > 0`): zero-lock, zero-atomic fast path.
+// - Shared persistent (`rc == 0`) or MT (`rc < 0`) IO.Ref:
+//   stored values are promoted via `rc.markMultiThreaded` (negative atomic RC, NO global lock!),
+//   so old values replaced by `set`/`swap`/`modify` are reclaimed IMMEDIATELY when their refcount
+//   reaches 0 instead of accumulating history until shutdown (matches Lean `io.cpp`).
 // ---------------------------------------------------------------------------
 
 pub fn voidMk(a: Obj) Obj {
@@ -79,53 +130,97 @@ pub fn stMkRef(a: Obj) Obj {
         .tag = obj.tag_ref,
     };
     const r: *obj.RefObject = @ptrCast(@alignCast(hdr));
-    r.value = a;
+    r.value = @intFromEnum(a);
     return obj.fromPtr(hdr);
 }
 
 pub fn stRefGet(ref_obj: Obj) Obj {
     const r = obj.toRef(ref_obj);
-    const v = r.value;
-    rc.inc(v);
-    return v;
+    const rc_val = rc.readRc(obj.toPtr(ref_obj));
+    if (builtin.single_threaded or rc_val > 0) {
+        const v: Obj = @enumFromInt(r.value);
+        rc.inc(v);
+        return v;
+    }
+    // Temporarily lock this Ref cell with sentinel `0` while incrementing `v`'s atomic RC
+    // so a concurrent `stRefSwap`/`stRefTake` cannot free `v` before `rc.inc(v)` completes.
+    var spins: usize = 0;
+    while (true) {
+        const bits = @atomicRmw(usize, &r.value, .Xchg, 0, .acq_rel);
+        if (bits != 0) {
+            const v: Obj = @enumFromInt(bits);
+            rc.inc(v);
+            @atomicStore(usize, &r.value, bits, .release);
+            return v;
+        }
+        backoff(&spins);
+    }
 }
 
 pub fn stRefTake(ref_obj: Obj) Obj {
     const r = obj.toRef(ref_obj);
-    const v = r.value;
-    if (rc.isPersistent(ref_obj)) {
-        rc.inc(v);
+    const rc_val = rc.readRc(obj.toPtr(ref_obj));
+    if (builtin.single_threaded or rc_val > 0) {
+        const v: Obj = @enumFromInt(r.value);
+        r.value = @intFromEnum(obj.box(0));
+        return v;
     }
-    r.value = obj.box(0);
-    return v;
+    var spins: usize = 0;
+    while (true) {
+        const bits = @atomicRmw(usize, &r.value, .Xchg, 0, .acq_rel);
+        if (bits != 0) {
+            return @enumFromInt(bits);
+        }
+        backoff(&spins);
+    }
+}
+
+pub fn stRefPut(ref_obj: Obj, a: Obj) Obj {
+    const r = obj.toRef(ref_obj);
+    const rc_val = rc.readRc(obj.toPtr(ref_obj));
+    if (rc_val <= 0) {
+        // Promote to MT atomic RC (NOT persistent!) so future replacements immediately reclaim old values.
+        rc.markMultiThreaded(a);
+    }
+    if (builtin.single_threaded or rc_val > 0) {
+        const old_bits = r.value;
+        r.value = @intFromEnum(a);
+        if (old_bits != 0) rc.dec(@enumFromInt(old_bits));
+        return obj.box(0);
+    }
+    @atomicStore(usize, &r.value, @intFromEnum(a), .release);
+    return obj.box(0);
 }
 
 pub fn stRefSet(ref_obj: Obj, a: Obj) Obj {
-    const r = obj.toRef(ref_obj);
-    if (rc.isPersistent(ref_obj)) {
-        rc.markPersistent(a);
-    }
-    const old = r.value;
-    r.value = a;
+    const old = stRefSwap(ref_obj, a);
     rc.dec(old);
     return obj.box(0);
 }
 
-pub fn stRefPut(ref_obj: Obj, a: Obj) Obj {
-    return stRefSet(ref_obj, a);
-}
-
 pub fn stRefSwap(ref_obj: Obj, a: Obj) Obj {
     const r = obj.toRef(ref_obj);
-    if (rc.isPersistent(ref_obj)) {
-        rc.markPersistent(a);
+    const rc_val = rc.readRc(obj.toPtr(ref_obj));
+    if (rc_val <= 0) {
+        rc.markMultiThreaded(a);
     }
-    const old = r.value;
-    if (rc.isPersistent(ref_obj)) {
-        rc.inc(old);
+    if (builtin.single_threaded or rc_val > 0) {
+        const old: Obj = @enumFromInt(r.value);
+        r.value = @intFromEnum(a);
+        return old;
     }
-    r.value = a;
-    return old;
+    const new_bits = @intFromEnum(a);
+    var spins: usize = 0;
+    while (true) {
+        const cur = @atomicLoad(usize, &r.value, .acquire);
+        if (cur == 0) {
+            backoff(&spins);
+            continue;
+        }
+        if (@cmpxchgStrong(usize, &r.value, cur, new_bits, .acq_rel, .acquire) == null) {
+            return @enumFromInt(cur);
+        }
+    }
 }
 
 pub fn stRefPtrEq(r1: Obj, r2: Obj) u8 {

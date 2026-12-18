@@ -14,13 +14,20 @@ pub const io_shim = @import("io_shim.zig");
 
 pub const Obj = object.Obj;
 
-// Lifecycle & test hooks
+// Lifecycle & synchronization helpers
 pub const init = object.initRuntime;
 pub const deinit = rc.deinitRuntime;
 pub const getAllocator = object.getAllocator;
 pub const allocBytes = object.allocBytes;
 pub const freeBytes = object.freeBytes;
 pub const registerResetCallback = object.registerResetCallback;
+pub const enterCall = object.enterCall;
+pub const leaveCall = object.leaveCall;
+pub const CallGuard = object.CallGuard;
+pub const OnceResult = object.OnceResult;
+pub const onceIsDone = object.onceIsDone;
+pub const onceBegin = object.onceBegin;
+pub const onceEnd = object.onceEnd;
 pub const setStdoutHook = object.setStdoutHook;
 pub const setStderrHook = object.setStderrHook;
 pub const setPanicHook = object.setPanicHook;

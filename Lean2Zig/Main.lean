@@ -140,13 +140,17 @@ private def genMainZig (takesArgs : Bool) : String :=
     "const lean_stack_size: usize = if (@sizeOf(usize) == 8) (1 << 30) else (256 << 20);\n\n"
   let ctxBlock :=
     if takesArgs then
-      "const Ctx = struct { args: rt.Obj, code: u8 = 1 };\n" ++
+      "const Ctx = struct { arg_items: []const []const u8, code: u8 = 1 };\n" ++
       "fn runLean(ctx: *Ctx) void {\n" ++
-      "    ctx.code = gen.leanMainWithArgs(ctx.args);\n" ++
+      "    // Construct Lean args and finalize runtime on the worker thread so all TLS state stays thread-local.\n" ++
+      "    defer rt.deinit();\n" ++
+      "    const lean_args = rt.mkStringList(ctx.arg_items);\n" ++
+      "    ctx.code = gen.leanMainWithArgs(lean_args);\n" ++
       "}\n\n"
     else
       "const Ctx = struct { code: u8 = 1 };\n" ++
       "fn runLean(ctx: *Ctx) void {\n" ++
+      "    defer rt.deinit();\n" ++
       "    ctx.code = gen.leanMain();\n" ++
       "}\n\n"
   let threadHelper :=
@@ -161,6 +165,7 @@ private def genMainZig (takesArgs : Bool) : String :=
     "    ) callconv(.winapi) ?std.os.windows.HANDLE;\n" ++
     "    extern \"kernel32\" fn WaitForSingleObject(std.os.windows.HANDLE, u32) callconv(.winapi) u32;\n" ++
     "    extern \"kernel32\" fn CloseHandle(std.os.windows.HANDLE) callconv(.winapi) i32;\n" ++
+    "    extern \"kernel32\" fn SetConsoleOutputCP(u32) callconv(.winapi) i32;\n" ++
     "    const STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x00010000;\n" ++
     "    fn entry(p: ?*anyopaque) callconv(.winapi) u32 {\n" ++
     "        runLean(@ptrCast(@alignCast(p)));\n" ++
@@ -190,8 +195,10 @@ private def genMainZig (takesArgs : Bool) : String :=
   let mainFn :=
     if takesArgs then
       "pub fn main(init: std.process.Init.Minimal) u8 {\n" ++
+      "    if (builtin.os.tag == .windows) {\n" ++
+      "        _ = WinThread.SetConsoleOutputCP(65001);\n" ++
+      "    }\n" ++
       "    const alloc = rt.getAllocator();\n" ++
-      "    defer rt.deinit();\n" ++
       "    var arg_list: std.ArrayList([]const u8) = .empty;\n" ++
       "    defer arg_list.deinit(alloc);\n" ++
       "    var it = init.args.iterateAllocator(alloc) catch @panic(\"failed to read CLI args\");\n" ++
@@ -200,13 +207,15 @@ private def genMainZig (takesArgs : Bool) : String :=
       "    while (it.next()) |a| {\n" ++
       "        arg_list.append(alloc, a) catch @panic(\"oom\");\n" ++
       "    }\n" ++
-      "    var ctx: Ctx = .{ .args = rt.mkStringList(arg_list.items) };\n" ++
+      "    var ctx: Ctx = .{ .arg_items = arg_list.items };\n" ++
       "    runOnBigStack(&ctx);\n" ++
       "    return ctx.code;\n" ++
       "}\n"
     else
       "pub fn main() u8 {\n" ++
-      "    defer rt.deinit();\n" ++
+      "    if (builtin.os.tag == .windows) {\n" ++
+      "        _ = WinThread.SetConsoleOutputCP(65001);\n" ++
+      "    }\n" ++
       "    var ctx: Ctx = .{};\n" ++
       "    runOnBigStack(&ctx);\n" ++
       "    return ctx.code;\n" ++

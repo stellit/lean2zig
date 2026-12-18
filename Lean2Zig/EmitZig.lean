@@ -668,45 +668,50 @@ private def emitFDecl (d : IR.Decl) : EmitM Unit := do
   let retStr := irTypeToZig retTy
 
   if ps.isEmpty then
-    -- 0-arg closed constant / initialized global.
-    let doneFlag := s!"g_{zigName}_done"
-    modify fun st => { st with globalDoneFlags := st.globalDoneFlags.push doneFlag }
+    -- 0-arg closed constant / initialized global: process-level Once (lock-free acquire load on fast path, zero TLS).
+    let stateFlag := s!"g_{zigName}_state"
+    modify fun st => { st with globalDoneFlags := st.globalDoneFlags.push stateFlag }
     emitLn s!"var g_{zigName}: {retStr} = undefined;"
-    emitLn s!"var {doneFlag}: bool = false;"
+    emitLn s!"var {stateFlag}: u8 = 0;"
 
     if let some initFn := getBuiltinInitFnNameFor? ctx.env name <|> getInitFnNameFor? ctx.env name then
       emitLn s!"fn tryInit_{zigName}() bool \{"
       withIndent do
-        emitLn s!"if (!{doneFlag}) \{"
+        emitLn s!"if (rt.onceIsDone(&{stateFlag})) return true;"
+        emitLn s!"switch (rt.onceBegin(&{stateFlag})) \{"
         withIndent do
-          emitLn "ensureResetRegistered();"
-          emitLn s!"const _res = {mangleFnName initFn}();"
-          emitLn "if (!rt.ioResultIsOk(_res)) {"
-          withIndent do
-            emitLn "showUncaughtException(_res);"
-            emitLn "rt.dec(_res);"
-            emitLn "return false;"
-          emitLn "}"
-          emitLn "const _val = rt.ioResultGetValue(_res);"
-          if retTy.isScalar then
-            let op := unboxOpForType retTy
-            if op == "rt.unbox" then
-              emitLn s!"g_{zigName} = @truncate(rt.unbox(_val));"
-            else
-              emitLn s!"g_{zigName} = {op}(_val);"
-          else
-            emitLn "rt.inc(_val);"
-            emitLn "rt.markPersistent(_val);"
-            emitLn s!"g_{zigName} = _val;"
-          emitLn "rt.dec(_res);"
-          emitLn s!"{doneFlag} = true;"
+          emitLn ".done => return true,"
+          emitLn ".failed => return false,"
+          emitLn ".run => {},"
         emitLn "}"
+        emitLn "ensureResetRegistered();"
+        emitLn s!"const _res = {mangleFnName initFn}();"
+        emitLn "if (!rt.ioResultIsOk(_res)) {"
+        withIndent do
+          emitLn "showUncaughtException(_res);"
+          emitLn "rt.dec(_res);"
+          emitLn s!"rt.onceEnd(&{stateFlag}, false);"
+          emitLn "return false;"
+        emitLn "}"
+        emitLn "const _val = rt.ioResultGetValue(_res);"
+        if retTy.isScalar then
+          let op := unboxOpForType retTy
+          if op == "rt.unbox" then
+            emitLn s!"g_{zigName} = @truncate(rt.unbox(_val));"
+          else
+            emitLn s!"g_{zigName} = {op}(_val);"
+        else
+          emitLn "rt.inc(_val);"
+          emitLn "rt.markPersistent(_val);"
+          emitLn s!"g_{zigName} = _val;"
+        emitLn "rt.dec(_res);"
+        emitLn s!"rt.onceEnd(&{stateFlag}, true);"
         emitLn "return true;"
       emitLn "}"
       emitLn "// Lazy fallback if accessed before `initModule()`; panics on error since no status channel exists."
       emitLn s!"fn get_{zigName}() {retStr} \{"
       withIndent do
-        emitLn s!"if (!{doneFlag}) \{"
+        emitLn s!"if (!rt.onceIsDone(&{stateFlag})) \{"
         withIndent do
           emitLn s!"if (!tryInit_{zigName}()) rt.panicInternal(\"initializer failed for {name}\");"
         emitLn "}"
@@ -718,14 +723,18 @@ private def emitFDecl (d : IR.Decl) : EmitM Unit := do
       emitLn "}"
       emitLn s!"fn get_{zigName}() {retStr} \{"
       withIndent do
-        emitLn s!"if (!{doneFlag}) \{"
+        emitLn s!"if (rt.onceIsDone(&{stateFlag})) return g_{zigName};"
+        emitLn s!"switch (rt.onceBegin(&{stateFlag})) \{"
         withIndent do
-          emitLn "ensureResetRegistered();"
-          emitLn s!"g_{zigName} = init_{zigName}();"
-          if retTy.isObj then
-            emitLn s!"rt.markPersistent(g_{zigName});"
-          emitLn s!"{doneFlag} = true;"
+          emitLn s!".done => return g_{zigName},"
+          emitLn s!".failed => rt.panicInternal(\"constant initialization failed for {name}\"),"
+          emitLn ".run => {},"
         emitLn "}"
+        emitLn "ensureResetRegistered();"
+        emitLn s!"g_{zigName} = init_{zigName}();"
+        if retTy.isObj then
+          emitLn s!"rt.markPersistent(g_{zigName});"
+        emitLn s!"rt.onceEnd(&{stateFlag}, true);"
         emitLn s!"return g_{zigName};"
       emitLn "}"
     emitBlank
@@ -795,6 +804,8 @@ private def emitCAbiExports (roots : Array Name) : EmitM (Array (Name × String)
         let retTy := d.resultType
         emitLn s!"pub export fn {expName}({sigParams}) callconv(.c) {cAbiType retTy} \{"
         withIndent do
+          emitLn "rt.enterCall();"
+          emitLn "defer rt.leaveCall();"
           let callArgs := nvPs.map fun p =>
             if p.ty.isObj then s!"@as(rt.Obj, @enumFromInt({paramWireName p.x}))"
             else paramWireName p.x
@@ -813,40 +824,47 @@ private def emitBigNatLitHelpers : EmitM Unit := do
   let lits := (← get).bigNatLits.toArray.qsort (· < ·)
   for decStr in lits do
     let gName := s!"g_lit_nat_{decStr}"
-    let doneFlag := s!"{gName}_done"
-    modify fun st => { st with globalDoneFlags := st.globalDoneFlags.push doneFlag }
+    let stateFlag := s!"{gName}_state"
+    modify fun st => { st with globalDoneFlags := st.globalDoneFlags.push stateFlag }
     emitLn s!"var {gName}: rt.Obj = undefined;"
-    emitLn s!"var {doneFlag}: bool = false;"
+    emitLn s!"var {stateFlag}: u8 = 0;"
     emitLn s!"fn get_lit_nat_{decStr}() rt.Obj \{"
     withIndent do
-      emitLn s!"if (!{doneFlag}) \{"
+      emitLn s!"if (rt.onceIsDone(&{stateFlag})) return {gName};"
+      emitLn s!"switch (rt.onceBegin(&{stateFlag})) \{"
       withIndent do
-        emitLn "ensureResetRegistered();"
-        emitLn s!"{gName} = rt.cstrToNat(\"{decStr}\");"
-        emitLn s!"rt.markPersistent({gName});"
-        emitLn s!"{doneFlag} = true;"
+        emitLn s!".done => return {gName},"
+        emitLn ".failed => rt.panicInternal(\"big nat literal initialization failed\"),"
+        emitLn ".run => {},"
       emitLn "}"
+      emitLn "ensureResetRegistered();"
+      emitLn s!"{gName} = rt.cstrToNat(\"{decStr}\");"
+      emitLn s!"rt.markPersistent({gName});"
+      emitLn s!"rt.onceEnd(&{stateFlag}, true);"
       emitLn s!"return {gName};"
     emitLn "}"
     emitBlank
 
 private def emitGlobalResetHelper : EmitM Unit := do
   let flags := (← get).globalDoneFlags
-  emitLn "var g_reset_registered: bool = false;"
+  emitLn "var g_reset_state: u8 = 0;"
   emitLn "fn ensureResetRegistered() void {"
   withIndent do
-    emitLn "if (!g_reset_registered) {"
+    emitLn "if (rt.onceIsDone(&g_reset_state)) return;"
+    emitLn "switch (rt.onceBegin(&g_reset_state)) {"
     withIndent do
-      emitLn "rt.registerResetCallback(&resetGlobals);"
-      emitLn "g_reset_registered = true;"
+      emitLn ".done, .failed => return,"
+      emitLn ".run => {},"
     emitLn "}"
+    emitLn "rt.registerResetCallback(&resetGlobals);"
+    emitLn "rt.onceEnd(&g_reset_state, true);"
   emitLn "}"
   emitBlank
   emitLn "pub fn resetGlobals() void {"
   withIndent do
-    emitLn "g_reset_registered = false;"
+    emitLn "g_reset_state = 0;"
     for flag in flags do
-      emitLn s!"{flag} = false;"
+      emitLn s!"{flag} = 0;"
   emitLn "}"
   emitBlank
 
@@ -875,21 +893,26 @@ private def emitShowUncaughtExceptionHelper : EmitM Unit := do
 private def emitInitModuleHelper : EmitM Unit := do
   let ctx ← read
   modify fun st => {
-    st with globalDoneFlags := st.globalDoneFlags.push "g_module_initialized" |>.push "g_module_init_failed"
+    st with globalDoneFlags := st.globalDoneFlags.push "g_module_init_state"
   }
-  emitLn "var g_module_initialized: bool = false;"
-  emitLn "var g_module_init_failed: bool = false;"
+  emitLn "var g_module_init_state: u8 = 0;"
   emitLn "pub fn initModule() bool {"
   withIndent do
-    emitLn "if (g_module_init_failed) return false;"
-    emitLn "if (g_module_initialized) return true;"
+    emitLn "const _guard = rt.CallGuard.enter();"
+    emitLn "defer _guard.leave();"
+    emitLn "if (rt.onceIsDone(&g_module_init_state)) return true;"
+    emitLn "switch (rt.onceBegin(&g_module_init_state)) {"
+    withIndent do
+      emitLn ".done => return true,"
+      emitLn ".failed => return false,"
+      emitLn ".run => {},"
+    emitLn "}"
     emitLn "ensureResetRegistered();"
-    emitLn "g_module_initialized = true;"
     for d in ctx.prog.fdecls do
       if let .fdecl name ps _ _ _ := d then
         if ps.isEmpty then
           if (getBuiltinInitFnNameFor? ctx.env name <|> getInitFnNameFor? ctx.env name).isSome then
-            emitLn s!"if (!tryInit_{mangleFnName name}()) \{ g_module_initialized = false; g_module_init_failed = true; return false; }"
+            emitLn s!"if (!tryInit_{mangleFnName name}()) \{ rt.onceEnd(&g_module_init_state, false); return false; }"
         else if isIOUnitInitFn ctx.env name || isIOUnitBuiltinInitFn ctx.env name then
           emitLn "{"
           withIndent do
@@ -898,12 +921,12 @@ private def emitInitModuleHelper : EmitM Unit := do
             withIndent do
               emitLn "showUncaughtException(_res);"
               emitLn "rt.dec(_res);"
-              emitLn "g_module_initialized = false;"
-              emitLn "g_module_init_failed = true;"
+              emitLn "rt.onceEnd(&g_module_init_state, false);"
               emitLn "return false;"
             emitLn "}"
             emitLn "rt.dec(_res);"
           emitLn "}"
+    emitLn "rt.onceEnd(&g_module_init_state, true);"
     emitLn "return true;"
   emitLn "}"
   emitBlank
@@ -911,11 +934,15 @@ private def emitInitModuleHelper : EmitM Unit := do
 private def emitCAbiSupportExports : EmitM Unit := do
   let ctx ← read
   let pfx := ctx.cfg.exportPrefix
-  emitLn "// C ABI lifecycle & object helpers (single-threaded Tier-1 runtime)."
+  emitLn "// C ABI lifecycle & object helpers (process-shared Tier-1 runtime, lock-free fast path)."
+  emitLn "// Concurrency rule: multiple threads may call exported functions concurrently without external locks;"
+  emitLn "// module constants and `initialize` state are shared once per process (zero per-thread duplication)."
+  emitLn "// Do NOT pass non-persistent Lean `Obj` handles across threads; pass scalars, bytes, or JSON across threads."
   emitLn s!"// Ownership rule: object handles (`usize`) returned from exported Lean functions"
-  emitLn s!"// are owned by the caller and must be released via `{pfx}lean_rt_dec`."
-  emitLn s!"// All handles become invalid after `{pfx}lean_rt_finalize()`."
-  emitLn s!"// `{pfx}lean_rt_initialize()` returns 0 on success, 1 if an initializer threw an IO.Error."
+  emitLn s!"// are owned by the caller and must be released on the same thread via `{pfx}lean_rt_dec`."
+  emitLn s!"// Call `{pfx}lean_rt_finalize()` once at process shutdown after all worker threads have stopped;"
+  emitLn "// all handles become invalid after finalize."
+  emitLn s!"// `{pfx}lean_rt_initialize()` is thread-safe and idempotent; returns 0 on success, 1 on IO.Error."
   emitLn s!"pub export fn {pfx}lean_rt_initialize() callconv(.c) u8 \{"
   withIndent do
     emitLn "return if (initModule()) 0 else 1;"
@@ -981,6 +1008,8 @@ private def emitMainRunner (mainDecl : IR.Decl) : EmitM (Bool × Bool) := do
 
   emitLn "pub fn leanMainWithArgs(args: rt.Obj) u8 {"
   withIndent do
+    emitLn "rt.enterCall();"
+    emitLn "defer rt.leaveCall();"
     emitLn "if (!initModule()) {"
     withIndent do
       emitLn "rt.dec(args);"
@@ -1048,7 +1077,7 @@ def emitZigModule (env : Environment) (prog : CollectedProgram) (roots : Array N
     (cfg : EmitConfig := {}) : EmitResult :=
   let action : EmitM (Array (Name × String) × Bool × Bool × Bool) := do
     emitLn "// Auto-generated by lean2zig from Lean 4.35.0 IR"
-    emitLn "// Note: Tier-1 runtime is single-threaded; serialize host FFI calls if invoked across threads."
+    emitLn "// Concurrency model: process-shared constants/init (lock-free acquire fast path, zero TLS) + thread-local non-atomic RC."
     emitLn "const builtin = @import(\"builtin\");"
     emitLn "const rt = @import(\"lean_rt\");"
     emitLn "// Safety-panic handler when this file is the root module (library / wasm builds). Needed on"

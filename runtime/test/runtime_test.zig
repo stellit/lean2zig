@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const rt = @import("lean_rt");
 
 test "Perceus RC, deep list iterative free, and persistent registry zero-leak" {
@@ -320,4 +321,248 @@ test "Code review P0/P1/P3 runtime regressions: UTF-8 boundaries, NaN toBits, ex
     const tgt = rt.systemPlatformTarget(rt.box(0));
     defer rt.dec(tgt);
     try std.testing.expect(std.mem.indexOf(u8, rt.stringBytes(tgt), "-") != null);
+}
+
+const WorkerResult = struct {
+    ok: bool = false,
+};
+
+var g_thunk_eval_count: std.atomic.Value(u32) = .init(0);
+
+fn persistentThunkBody(_: rt.Obj) rt.Obj {
+    _ = g_thunk_eval_count.fetchAdd(1, .acq_rel);
+    return rt.mkString("shared-thunk-value");
+}
+
+const SharedConcCtx = struct {
+    shared_const: rt.Obj,
+    shared_thunk: rt.Obj,
+    shared_ref: rt.Obj,
+};
+
+fn concWorkerMain(tid: usize, shared: *const SharedConcCtx, res: *WorkerResult) void {
+    rt.captureStart();
+    defer rt.captureStop();
+
+    var tag_buf: [32]u8 = undefined;
+    const tag_str = std.fmt.bufPrint(&tag_buf, "worker-{d}", .{tid}) catch unreachable;
+
+    var ok = true;
+    var iter: usize = 0;
+    while (iter < 200) : (iter += 1) {
+        const b = rt.unsignedToNat(@intCast(iter + tid + 3));
+        const e = rt.unsignedToNat(40);
+        const m = rt.unsignedToNat(1_000_000_007);
+        const p = rt.natPowmod(b, e, m);
+        rt.dec(b);
+        rt.dec(e);
+        rt.dec(m);
+        rt.dec(p);
+
+        // Read shared process-level persistent constant concurrently
+        var s = rt.mkString("hi:");
+        s = rt.stringAppend(s, shared.shared_const);
+        if (!std.mem.eql(u8, rt.stringBytes(s), "hi:process-const")) ok = false;
+        rt.dec(s);
+
+        // Force shared persistent Thunk concurrently (must evaluate exactly once across all threads)
+        const tv = rt.thunkGet(shared.shared_thunk);
+        if (!std.mem.eql(u8, rt.stringBytes(tv), "shared-thunk-value")) ok = false;
+
+        // Atomic modify (take -> +1 -> put) on shared process-level persistent IO.Ref
+        const cur = rt.stRefTake(shared.shared_ref);
+        const next = rt.box(rt.unbox(cur) + 1);
+        _ = rt.stRefPut(shared.shared_ref, next);
+
+        var arr = rt.mkEmptyArray();
+        arr = rt.arrayPush(arr, rt.box(iter));
+        arr = rt.arrayPush(arr, rt.box(tid));
+        if (rt.unbox(rt.arrayUgetBorrowed(arr, 1)) != tid) ok = false;
+        rt.dec(arr);
+    }
+
+    // Verify thread-local stdout capture stays isolated per thread
+    rt.object.writeStdout(tag_str);
+    if (!std.mem.eql(u8, rt.capturedStdout(), tag_str)) ok = false;
+
+    res.ok = ok;
+}
+
+test "Process-shared allocator/constants/Thunk/IO.Ref across 8 concurrent OS threads (zero leaks)" {
+    if (builtin.single_threaded) return;
+
+    // Single process-level thread-safe allocator shared across all worker threads (fixes M6)
+    var gpa: std.heap.DebugAllocator(.{ .thread_safe = true }) = .init;
+    defer {
+        const check = gpa.deinit();
+        std.debug.assert(check != .leak);
+    }
+    rt.init(gpa.allocator());
+    defer rt.deinit();
+
+    g_thunk_eval_count.store(0, .release);
+
+    const shared_const = rt.mkString("process-const");
+    rt.markPersistent(shared_const);
+
+    const shared_thunk = rt.mkThunk(rt.allocClosure(@ptrCast(&persistentThunkBody), 1, 0));
+    rt.markPersistent(shared_thunk);
+
+    const shared_ref = rt.stMkRef(rt.box(0));
+    rt.markPersistent(shared_ref);
+
+    const shared: SharedConcCtx = .{
+        .shared_const = shared_const,
+        .shared_thunk = shared_thunk,
+        .shared_ref = shared_ref,
+    };
+
+    const n_threads = 8;
+    var threads: [n_threads]std.Thread = undefined;
+    var results: [n_threads]WorkerResult = @splat(.{});
+
+    for (0..n_threads) |i| {
+        threads[i] = try std.Thread.spawn(.{}, concWorkerMain, .{ i, &shared, &results[i] });
+    }
+    for (0..n_threads) |i| {
+        threads[i].join();
+    }
+    for (0..n_threads) |i| {
+        try std.testing.expect(results[i].ok);
+    }
+
+    // Persistent Thunk evaluated strictly once across all 8 concurrent threads
+    try std.testing.expectEqual(@as(u32, 1), g_thunk_eval_count.load(.acquire));
+
+    // Shared persistent IO.Ref observed all 8 * 200 = 1600 atomic modifications with zero lost updates
+    const final_val = rt.stRefGet(shared_ref);
+    try std.testing.expectEqual(@as(usize, n_threads * 200), rt.unbox(final_val));
+}
+
+test "N1: Shared IO.Ref uses atomic negative MT RC and immediately reclaims replaced heap values" {
+    var gpa: std.heap.DebugAllocator(.{ .thread_safe = true }) = .init;
+    defer {
+        const check = gpa.deinit();
+        std.debug.assert(check != .leak);
+    }
+    rt.init(gpa.allocator());
+    defer rt.deinit();
+
+    const ref_obj = rt.stMkRef(rt.mkEmptyArray());
+    rt.markPersistent(ref_obj);
+    const persistent_baseline = rt.object.g_persistent_objs.items.len;
+
+    // Repeatedly replace heap Array inside persistent IO.Ref via take -> push -> put (matches IO.Ref.modify)
+    var i: usize = 0;
+    while (i < 1000) : (i += 1) {
+        const cur = rt.stRefTake(ref_obj);
+        const next = rt.arrayPush(cur, rt.box(i));
+        _ = rt.stRefPut(ref_obj, next);
+    }
+
+    // Storing 1000 heap Arrays into the persistent IO.Ref must add ZERO entries to g_persistent_objs!
+    try std.testing.expectEqual(persistent_baseline, rt.object.g_persistent_objs.items.len);
+
+    // Current array is MT (rc < 0) and has all 1000 elements; reading it returns an owned MT ref.
+    const arr = rt.stRefGet(ref_obj);
+    try std.testing.expect(rt.rc.isMultiThreaded(arr));
+    try std.testing.expectEqual(@as(usize, 1000), rt.arraySizeRaw(arr));
+    rt.dec(arr);
+}
+
+fn identityThunkBody(captured: rt.Obj, unit: rt.Obj) rt.Obj {
+    rt.dec(unit);
+    return captured;
+}
+
+test "O1: Persistent Thunk evaluating to MT object from shared IO.Ref frees cleanly with zero double-free/leak" {
+    var gpa: std.heap.DebugAllocator(.{ .thread_safe = true }) = .init;
+    defer {
+        const check = gpa.deinit();
+        std.debug.assert(check != .leak);
+    }
+    rt.init(gpa.allocator());
+    defer rt.deinit();
+
+    // Create persistent Ref and put a freshly allocated Array -> promoted to MT (rc = -1)
+    const ref_obj = rt.stMkRef(rt.mkEmptyArray());
+    rt.markPersistent(ref_obj);
+
+    var arr = rt.mkEmptyArray();
+    arr = rt.arrayPush(arr, rt.box(10));
+    arr = rt.arrayPush(arr, rt.box(20));
+    _ = rt.stRefSet(ref_obj, arr);
+
+    // Get an owned ref to the MT array and capture it inside a persistent Thunk
+    const mt_arr = rt.stRefGet(ref_obj);
+    try std.testing.expect(rt.rc.isMultiThreaded(mt_arr));
+    const cl = rt.allocClosure(@ptrCast(&identityThunkBody), 2, 1);
+    rt.closureSet(cl, 0, mt_arr);
+    const th = rt.mkThunk(cl);
+    rt.markPersistent(th);
+
+    // Force persistent Thunk -> evaluates to the already-frozen MT array; markPersistent again must be idempotent
+    const res1 = rt.thunkGetOwn(th);
+    rt.markPersistent(res1);
+    try std.testing.expectEqual(@as(usize, 2), rt.arraySizeRaw(res1));
+
+    // Repeated dec (simulating callers dropping return values of a global constant) must NOT free frozen object
+    var k: usize = 0;
+    while (k < 20) : (k += 1) {
+        rt.dec(res1);
+    }
+    try std.testing.expectEqual(@as(usize, 2), rt.arraySizeRaw(res1));
+}
+
+fn raceThunkEvalWorker(th: rt.Obj, go: *std.atomic.Value(bool)) void {
+    while (!go.load(.acquire)) {
+        std.atomic.spinLoopHint();
+    }
+    const v = rt.thunkGetOwn(th);
+    rt.dec(v);
+}
+
+test "R10-P1: Freezing MT node skips MT child traversal and is race-free with concurrent MT Thunk evaluation" {
+    var gpa: std.heap.DebugAllocator(.{ .thread_safe = true }) = .init;
+    defer {
+        const check = gpa.deinit();
+        std.debug.assert(check != .leak);
+    }
+    rt.init(gpa.allocator());
+    defer rt.deinit();
+
+    // 1. Freezing an MT Array of MT Strings registers ONLY the Array shell, leaving its elements unfrozen MT.
+    var arr = rt.mkEmptyArray();
+    arr = rt.arrayPush(arr, rt.mkString("child-0"));
+    arr = rt.arrayPush(arr, rt.mkString("child-1"));
+    arr = rt.arrayPush(arr, rt.mkString("child-2"));
+    rt.rc.markMultiThreaded(arr);
+
+    const before_len = rt.object.g_persistent_objs.items.len;
+    rt.markPersistent(arr);
+    try std.testing.expectEqual(before_len + 1, rt.object.g_persistent_objs.items.len);
+    const elem0 = rt.arrayUgetBorrowed(arr, 0);
+    try std.testing.expect(rt.rc.isMultiThreaded(elem0));
+    try std.testing.expect(!rt.rc.isPersistent(elem0));
+    try std.testing.expectEqualStrings("child-0", rt.stringBytes(elem0));
+
+    // 2. Concurrent stress: freeze an unevaluated MT Thunk on one thread while another evaluates it.
+    if (!builtin.single_threaded) {
+        var iter: usize = 0;
+        while (iter < 200) : (iter += 1) {
+            const payload = rt.mkString("race-payload");
+            const cl = rt.allocClosure(@ptrCast(&identityThunkBody), 2, 1);
+            rt.closureSet(cl, 0, payload);
+            const th = rt.mkThunk(cl);
+            rt.rc.markMultiThreaded(th);
+            rt.inc(th); // second ref for worker thread
+
+            var go: std.atomic.Value(bool) = .init(false);
+            const worker = try std.Thread.spawn(.{}, raceThunkEvalWorker, .{ th, &go });
+            go.store(true, .release);
+            rt.markPersistent(th);
+            worker.join();
+            rt.dec(th);
+        }
+    }
 }

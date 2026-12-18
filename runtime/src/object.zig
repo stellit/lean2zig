@@ -116,12 +116,12 @@ pub const MpzObject = extern struct {
 pub const ThunkObject = extern struct {
     header: ObjectHeader,
     value: usize, // 0 means unevaluated, non-zero is Obj
-    closure: usize, // 0 means cleared, non-zero is Obj
+    closure: usize, // 0 = cleared, 1 = evaluating (persistent CAS lock), >=2 = Obj closure ptr
 };
 
 pub const RefObject = extern struct {
     header: ObjectHeader,
-    value: Obj,
+    value: usize, // 0 = taken sentinel on persistent Ref, non-zero is Obj
 };
 
 pub const TaskObject = extern struct {
@@ -153,6 +153,87 @@ comptime {
 }
 
 // ---------------------------------------------------------------------------
+// Lock-free / cold-path synchronization primitives (zero libc/OS thread dep)
+// ---------------------------------------------------------------------------
+
+/// Tiny 1-byte spin lock built on `std.atomic.Mutex` (no-op in single-threaded / wasm32 builds).
+pub const SpinLock = struct {
+    inner: std.atomic.Mutex = .unlocked,
+
+    pub fn lock(self: *SpinLock) void {
+        if (builtin.single_threaded) return;
+        var spins: usize = 0;
+        while (!self.inner.tryLock()) {
+            spins += 1;
+            if (spins < 64) {
+                std.atomic.spinLoopHint();
+            } else {
+                std.Thread.yield() catch std.atomic.spinLoopHint();
+            }
+        }
+    }
+
+    pub fn unlock(self: *SpinLock) void {
+        if (builtin.single_threaded) return;
+        self.inner.unlock();
+    }
+};
+
+pub const OnceResult = enum { run, done, failed };
+
+/// Fast-path lock-free acquire load for process-level once-initialized constants/modules.
+/// States: 0 = uninit, 1 = running, 2 = done, 3 = failed.
+pub inline fn onceIsDone(state: *const u8) bool {
+    if (builtin.single_threaded) return state.* == 2;
+    return @atomicLoad(u8, state, .acquire) == 2;
+}
+
+pub fn onceBegin(state: *u8) OnceResult {
+    if (builtin.single_threaded) {
+        return switch (state.*) {
+            0 => blk: {
+                state.* = 1;
+                break :blk .run;
+            },
+            2 => .done,
+            3 => .failed,
+            else => panicInternal("recursive constant initialization cycle"),
+        };
+    }
+    var spins: usize = 0;
+    while (true) {
+        const cur = @atomicLoad(u8, state, .acquire);
+        switch (cur) {
+            2 => return .done,
+            3 => return .failed,
+            0 => {
+                if (@cmpxchgStrong(u8, state, 0, 1, .acquire, .acquire) == null) {
+                    return .run;
+                }
+            },
+            1 => {
+                spins += 1;
+                if (spins < 64) {
+                    std.atomic.spinLoopHint();
+                } else {
+                    std.Thread.yield() catch std.atomic.spinLoopHint();
+                }
+            },
+            else => unreachable,
+        }
+    }
+}
+
+pub fn onceEnd(state: *u8, ok: bool) void {
+    const final: u8 = if (ok) 2 else 3;
+    if (builtin.single_threaded) {
+        state.* = final;
+    } else {
+        @atomicStore(u8, state, final, .release);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Global runtime allocator, persistent registry, and hooks
 // ---------------------------------------------------------------------------
 
@@ -168,9 +249,10 @@ else
 fn defaultAllocator() std.mem.Allocator {
     if (builtin.target.cpu.arch == .wasm32) {
         return std.heap.wasm_allocator;
-    } else if (use_raw_fd_write) {
-        // iOS family always links libSystem. Its malloc avoids the PageAllocator `mmap` path, whose
-        // Debug-mode `unexpectedErrno` tracing reaches `std.Io.Threaded` (does not compile there).
+    } else if (use_raw_fd_write or builtin.target.abi.isAndroid()) {
+        // iOS family (libSystem) and Android (Bionic) always link libc. Using their native
+        // thread-safe malloc avoids std.Io.Threaded on iOS and avoids Zig's emutls overhead
+        // inside SmpAllocator on Android API 24-28.
         return std.heap.c_allocator;
     } else if (builtin.single_threaded) {
         return g_st_gpa.allocator();
@@ -179,19 +261,66 @@ fn defaultAllocator() std.mem.Allocator {
     }
 }
 
-var g_allocator: ?std.mem.Allocator = null;
+// Layer 1 & 3 (process-level): allocator, persistent registry, active-call guard, and panic config.
+var g_allocator: std.mem.Allocator = defaultAllocator();
+pub var g_rt_lock: SpinLock = .{};
 pub var g_persistent_objs: std.ArrayList(*ObjectHeader) = .empty;
 var g_reset_callbacks: std.ArrayList(ResetFn) = .empty;
-pub var g_stdout_hook: ?OutputHook = null;
-pub var g_stderr_hook: ?OutputHook = null;
+pub var g_active_calls: u32 = 0;
+pub var g_finalizing: u8 = 0;
 pub var g_panic_hook: ?PanicHook = null;
 pub var g_panic_messages: bool = true;
 pub var g_exit_on_panic: bool = false;
 pub var g_initializing: bool = false;
+var g_io_lock: SpinLock = .{};
 
-var g_capture_stdout: std.ArrayList(u8) = .empty;
-var g_capture_stderr: std.ArrayList(u8) = .empty;
-var g_capturing: bool = false;
+/// Track an in-flight entry into Lean code so `lean_rt_finalize()` / `rt.deinit()`
+/// fails loudly with a clear diagnostic instead of causing use-after-free on concurrent threads.
+/// Uses `.seq_cst` Dekker ordering with `deinitRuntime()` so neither side can miss the other's write.
+pub fn enterCall() void {
+    if (builtin.single_threaded) {
+        if (g_finalizing != 0) {
+            panicInternal("Lean exported function called concurrently with lean_rt_finalize()");
+        }
+        g_active_calls += 1;
+        return;
+    }
+    _ = @atomicRmw(u32, &g_active_calls, .Add, 1, .seq_cst);
+    if (@atomicLoad(u8, &g_finalizing, .seq_cst) != 0) {
+        _ = @atomicRmw(u32, &g_active_calls, .Sub, 1, .seq_cst);
+        panicInternal("Lean exported function called concurrently with lean_rt_finalize()");
+    }
+}
+
+pub fn leaveCall() void {
+    if (builtin.single_threaded) {
+        std.debug.assert(g_active_calls > 0);
+        g_active_calls -= 1;
+        return;
+    }
+    const prev = @atomicRmw(u32, &g_active_calls, .Sub, 1, .seq_cst);
+    std.debug.assert(prev > 0);
+}
+
+/// RAII call guard for Zig hosts calling generated `gen.l_*` functions directly (outside C ABI exports).
+/// Usage: `const guard = rt.CallGuard.enter(); defer guard.leave();`
+pub const CallGuard = struct {
+    pub inline fn enter() CallGuard {
+        enterCall();
+        return .{};
+    }
+
+    pub inline fn leave(_: CallGuard) void {
+        leaveCall();
+    }
+};
+
+// Thread-local I/O test/capture hooks so concurrent workers can capture stdout/stderr independently.
+pub threadlocal var g_stdout_hook: ?OutputHook = null;
+pub threadlocal var g_stderr_hook: ?OutputHook = null;
+threadlocal var g_capture_stdout: std.ArrayList(u8) = .empty;
+threadlocal var g_capture_stderr: std.ArrayList(u8) = .empty;
+threadlocal var g_capturing: bool = false;
 
 fn captureStdoutHook(msg: []const u8) void {
     g_capture_stdout.appendSlice(getAllocator(), msg) catch panicOom();
@@ -230,29 +359,34 @@ pub fn capturedStderr() []const u8 {
     return g_capture_stderr.items;
 }
 
-pub fn getAllocator() std.mem.Allocator {
-    if (g_allocator) |a| return a;
-    const a = defaultAllocator();
-    g_allocator = a;
-    return a;
+pub inline fn getAllocator() std.mem.Allocator {
+    return g_allocator;
 }
 
+/// Set the process-level allocator (must be thread-safe when called from multiple threads).
+/// Call once during host startup before spawning concurrent workers.
 pub fn initRuntime(alloc: std.mem.Allocator) void {
+    g_rt_lock.lock();
+    defer g_rt_lock.unlock();
     g_allocator = alloc;
     g_persistent_objs = .empty;
     g_reset_callbacks = .empty;
+    g_active_calls = 0;
+    g_finalizing = 0;
+    g_panic_hook = null;
+    g_panic_messages = true;
+    g_exit_on_panic = false;
+    g_initializing = false;
     g_capture_stdout = .empty;
     g_capture_stderr = .empty;
     g_capturing = false;
     g_stdout_hook = null;
     g_stderr_hook = null;
-    g_panic_hook = null;
-    g_panic_messages = true;
-    g_exit_on_panic = false;
-    g_initializing = false;
 }
 
 pub fn registerResetCallback(cb: ResetFn) void {
+    g_rt_lock.lock();
+    defer g_rt_lock.unlock();
     // Avoid duplicates.
     for (g_reset_callbacks.items) |existing| {
         if (existing == cb) return;
@@ -261,11 +395,13 @@ pub fn registerResetCallback(cb: ResetFn) void {
 }
 
 pub fn runResetCallbacks() void {
+    g_rt_lock.lock();
     for (g_reset_callbacks.items) |cb| {
         cb();
     }
     g_reset_callbacks.deinit(getAllocator());
     g_reset_callbacks = .empty;
+    g_rt_lock.unlock();
     captureStop();
 }
 
@@ -282,9 +418,9 @@ pub fn setPanicHook(hook: ?PanicHook) void {
 }
 
 /// Zig 0.17 `std.Io.Threaded` does not compile for the embedded Darwin targets
-/// (iOS / tvOS / visionOS / watchOS: its `NullFile` struct has no `fd` field there), so any
-/// reference to it breaks the whole build. These targets always link libSystem, so the runtime
-/// writes to the raw file descriptor via `std.c.write` instead.
+/// (iOS / tvOS / visionOS / watchOS: its `NullFile` struct has no `fd` field there), and its
+/// `global_single_threaded` instance is not concurrency-safe on any OS. The runtime therefore
+/// uses OS-native fd/handle writes directly on all native targets and provides `rt.panic` for iOS.
 pub const use_raw_fd_write = switch (builtin.target.os.tag) {
     .ios, .tvos, .visionos, .watchos => true,
     else => false,
@@ -313,6 +449,45 @@ else switch (builtin.zig_backend) {
     else => std.debug.FullPanic(std.debug.defaultPanic),
 };
 
+const WinStdIo = if (builtin.target.os.tag == .windows) struct {
+    extern "kernel32" fn GetStdHandle(u32) callconv(.winapi) ?std.os.windows.HANDLE;
+    extern "kernel32" fn WriteFile(
+        std.os.windows.HANDLE,
+        [*]const u8,
+        u32,
+        ?*u32,
+        ?*anyopaque,
+    ) callconv(.winapi) i32;
+    const STD_OUTPUT_HANDLE: u32 = @bitCast(@as(i32, -11));
+    const STD_ERROR_HANDLE: u32 = @bitCast(@as(i32, -12));
+
+    fn write(comptime is_stderr: bool, msg: []const u8) void {
+        const h = GetStdHandle(if (is_stderr) STD_ERROR_HANDLE else STD_OUTPUT_HANDLE) orelse return;
+        if (h == std.os.windows.INVALID_HANDLE_VALUE) return;
+        var rest = msg;
+        while (rest.len > 0) {
+            const chunk: u32 = @intCast(@min(rest.len, std.math.maxInt(u32)));
+            var written: u32 = 0;
+            if (WriteFile(h, rest.ptr, chunk, &written, null) == 0 or written == 0) return;
+            rest = rest[written..];
+        }
+    }
+} else struct {};
+
+fn writeLinuxFd(fd: i32, msg: []const u8) void {
+    var rest = msg;
+    while (rest.len > 0) {
+        const rc_raw = std.os.linux.write(fd, rest.ptr, rest.len);
+        const signed: isize = @bitCast(rc_raw);
+        if (signed < 0) {
+            if (std.os.linux.errno(rc_raw) == .INTR) continue;
+            return;
+        }
+        if (signed == 0) return;
+        rest = rest[@intCast(signed)..];
+    }
+}
+
 fn writeRawFd(fd: std.c.fd_t, msg: []const u8) void {
     var rest = msg;
     while (rest.len > 0) {
@@ -322,18 +497,19 @@ fn writeRawFd(fd: std.c.fd_t, msg: []const u8) void {
     }
 }
 
+/// Thread-safe, OS-native streaming write to stdout/stderr (never uses `std.Io.Threaded`).
+/// Serializes full write slices via `g_io_lock` so concurrent `IO.println` lines do not interleave.
 fn writeOsStream(comptime is_stderr: bool, msg: []const u8) void {
-    if (builtin.target.cpu.arch == .wasm32) return;
-    if (use_raw_fd_write) {
+    if (builtin.target.cpu.arch == .wasm32 or msg.len == 0) return;
+    g_io_lock.lock();
+    defer g_io_lock.unlock();
+    if (builtin.target.os.tag == .windows) {
+        WinStdIo.write(is_stderr, msg);
+    } else if (builtin.target.os.tag == .linux) {
+        writeLinuxFd(if (is_stderr) 2 else 1, msg);
+    } else {
         writeRawFd(if (is_stderr) 2 else 1, msg);
-        return;
     }
-    const io = std.Io.Threaded.global_single_threaded.io();
-    var buf: [256]u8 = undefined;
-    // Must use streaming mode so redirected regular files append at OS cursor instead of offset 0.
-    var w = (if (is_stderr) std.Io.File.stderr() else std.Io.File.stdout()).writerStreaming(io, &buf);
-    w.interface.writeAll(msg) catch {};
-    w.interface.flush() catch {};
 }
 
 pub fn writeStderr(msg: []const u8) void {

@@ -31,9 +31,21 @@ function WriteUtf8NoBom($path, $text) {
 
 function ReadNormalizedFile($path) {
     if (-not (Test-Path $path)) { return "" }
+    for ($attempt = 0; $attempt -lt 10; $attempt++) {
+        try {
+            $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+            try {
+                $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8, $true)
+                try {
+                    return $sr.ReadToEnd().Replace("`r`n", "`n").Trim()
+                } finally { $sr.Dispose() }
+            } finally { $fs.Dispose() }
+        } catch [System.IO.IOException] {
+            Start-Sleep -Milliseconds 50
+        }
+    }
     $bytes = [System.IO.File]::ReadAllBytes($path)
-    $text = [System.Text.Encoding]::UTF8.GetString($bytes)
-    return $text.Replace("`r`n", "`n").Trim()
+    return [System.Text.Encoding]::UTF8.GetString($bytes).Replace("`r`n", "`n").Trim()
 }
 
 # Compatible with both Windows PowerShell 5.1 and PowerShell 7 (pwsh) without triggering NativeCommandError on stderr.
@@ -244,6 +256,12 @@ foreach ($libName in @("06_wasm_library", "08_c_abi_string")) {
             $rI = Invoke-Native $zig @("build", "-Dtarget=$iosTarget", "-Doptimize=$iosMode", "-p", "zig-out-$iosTarget-$iosMode")
             if ($rI.ExitCode -eq 0) { Pass "$libName $iosTarget $iosMode staticlib" } else { Fail "$libName $iosTarget $iosMode staticlib:`n$($rI.Output)" }
         }
+        # Android API 24 cross-compilation + verify generated.zig emits zero `threadlocal` symbols (M5)
+        $rAnd = Invoke-Native $zig @("build", "-Dtarget=aarch64-linux-android.24", "-Doptimize=ReleaseSafe", "-p", "zig-out-android24")
+        $genText = [System.IO.File]::ReadAllText("$libOut\generated.zig")
+        if ($rAnd.ExitCode -eq 0 -and (-not ($genText -match "\bthreadlocal\b"))) {
+            Pass "$libName aarch64-linux-android.24 staticlib + zero TLS in generated.zig (M5)"
+        } else { Fail "$libName android24/TLS check failed:`n$($rAnd.Output)" }
         Pop-Location
     } else {
         Fail "$libName lean2zig failed:`n$($rLib.Output)"
@@ -491,6 +509,403 @@ if ($rMemEmit.ExitCode -eq 0) {
 } else { Fail "commit check emit failed:`n$($rMemEmit.Output)" }
 Remove-Item -Force $memLean -ErrorAction SilentlyContinue
 
+# Verify process-shared lock-free fast-path multi-threaded execution of compiled Lean code (8 concurrent threads, 733 funcs + Json + String COW + single process-level DebugAllocator zero-leak)
+$mtTestPath = "$root\tests\out\10_json_and_strings\mt_shared_test.zig"
+$mtZigSrc = @"
+const std = @import("std");
+const rt = @import("lean_rt");
+const gen = @import("generated");
+
+const WorkerRes = struct {
+    exit_code: u8 = 255,
+    out_ok: bool = false,
+};
+
+fn worker(expected: []const u8, res: *WorkerRes) void {
+    // Run twice per thread with thread-local stdout capture while sharing ONE process-level runtime & constants
+    rt.captureStart();
+    const c1 = gen.leanMain();
+    const out1 = std.mem.trim(u8, rt.capturedStdout(), " \r\n");
+    const ok1 = std.mem.eql(u8, out1, expected);
+    rt.captureStop();
+
+    rt.captureStart();
+    const c2 = gen.leanMain();
+    const out2 = std.mem.trim(u8, rt.capturedStdout(), " \r\n");
+    const ok2 = std.mem.eql(u8, out2, expected);
+    rt.captureStop();
+
+    res.exit_code = if (c1 == 0 and c2 == 0) 0 else 1;
+    res.out_ok = ok1 and ok2;
+}
+
+test "8 concurrent threads execute 733-function Lean Json+String module with shared Once constants & zero leaks" {
+    const expected = @embedFile("lean.stdout");
+    const exp_norm = std.mem.trim(u8, expected, " \r\n");
+    const alloc = std.testing.allocator;
+    var norm_list: std.ArrayList(u8) = .empty;
+    defer norm_list.deinit(alloc);
+    for (exp_norm) |ch| {
+        if (ch != '\r') try norm_list.append(alloc, ch);
+    }
+
+    var gpa: std.heap.DebugAllocator(.{ .thread_safe = true }) = .init;
+    defer {
+        const check = gpa.deinit();
+        std.debug.assert(check != .leak);
+    }
+    rt.init(gpa.allocator());
+    defer rt.deinit();
+
+    const n_threads = 8;
+    var threads: [n_threads]std.Thread = undefined;
+    var results: [n_threads]WorkerRes = @splat(.{});
+    for (0..n_threads) |i| {
+        threads[i] = try std.Thread.spawn(.{}, worker, .{ norm_list.items, &results[i] });
+    }
+    for (0..n_threads) |i| {
+        threads[i].join();
+    }
+    for (0..n_threads) |i| {
+        try std.testing.expectEqual(@as(u8, 0), results[i].exit_code);
+        try std.testing.expect(results[i].out_ok);
+    }
+}
+"@
+WriteUtf8NoBom $mtTestPath $mtZigSrc
+Push-Location "$root\tests\out\10_json_and_strings"
+$rMt = Invoke-Native $zig @("test", "--dep", "lean_rt", "--dep", "generated", "-Mroot=mt_shared_test.zig", "-Mlean_rt=../../../runtime/src/lean_rt.zig", "--dep", "lean_rt", "-Mgenerated=generated.zig")
+if ($rMt.ExitCode -eq 0) { Pass "8-thread process-shared concurrent Lean Json+String execution (zero leaks)" } else { Fail "8-thread process-shared test failed:`n$($rMt.Output)" }
+Pop-Location
+
+# Verify M1, M2, M4, M7 with 15_mt_shared_state.lean:
+# - Process-shared `initialize` IO.Ref (cross-thread visibility + 8-thread concurrent modify zero lost updates)
+# - 100 short-lived threads calling large constant table WITHOUT per-thread finalize -> single copy, zero leaks
+# - 8 threads doing 50 concurrent `IO.println` calls redirected to a real file -> 400 intact lines (no std.Io.Threaded race)
+$mtStateLean = "$root\tests\cases\15_mt_shared_state.lean"
+$mtStateOut = "$root\tests\out\15_mt_shared_state"
+$rMtStateEmit = Invoke-Native $lake @("exe", "lean2zig", $mtStateLean, "-o", $mtStateOut, "--runtime-path", "../../../runtime/src/lean_rt.zig")
+if ($rMtStateEmit.ExitCode -eq 0) {
+    $mtStateTestPath = "$mtStateOut\mt_state_test.zig"
+    $mtStateZigSrc = @'
+const std = @import("std");
+const rt = @import("lean_rt");
+const gen = @import("generated");
+
+fn callBump() u64 {
+    const res = gen.l_mtBump();
+    std.debug.assert(rt.ioResultIsOk(res));
+    const v = rt.unboxUint64(rt.ioResultGetValue(res));
+    rt.dec(res);
+    return v;
+}
+
+fn callGetCounter() u64 {
+    const res = gen.l_mtGetCounter();
+    std.debug.assert(rt.ioResultIsOk(res));
+    const v = rt.unboxUint64(rt.ioResultGetValue(res));
+    rt.dec(res);
+    return v;
+}
+
+fn callGetInitRuns() u32 {
+    const res = gen.l_mtGetInitRuns();
+    std.debug.assert(rt.ioResultIsOk(res));
+    const v = rt.unboxUint32(rt.ioResultGetValue(res));
+    rt.dec(res);
+    return v;
+}
+
+fn bumpWorker(iters: usize) void {
+    var i: usize = 0;
+    while (i < iters) : (i += 1) {
+        _ = callBump();
+    }
+}
+
+fn shortLivedLookupWorker(idx: u32, out: *u64) void {
+    // Deliberately do NOT call rt.init or rt.deinit on short-lived pool threads!
+    out.* = gen.mt_lookup(idx);
+}
+
+test "M1 & M2: process-shared IO.Ref, single-run initialize, and 100 short-lived threads without finalize" {
+    var gpa: std.heap.DebugAllocator(.{ .thread_safe = true }) = .init;
+    defer {
+        const check = gpa.deinit();
+        std.debug.assert(check != .leak);
+    }
+    rt.init(gpa.allocator());
+    defer rt.deinit();
+
+    try std.testing.expect(gen.initModule());
+
+    // M1: Cross-thread visibility of module-level IO.Ref
+    try std.testing.expectEqual(@as(u64, 1), callBump());
+    try std.testing.expectEqual(@as(u64, 2), callBump());
+    try std.testing.expectEqual(@as(u64, 3), callBump());
+
+    var t_single = try std.Thread.spawn(.{}, bumpWorker, .{1});
+    t_single.join();
+    try std.testing.expectEqual(@as(u64, 4), callGetCounter());
+
+    // M1: 8 concurrent threads x 200 atomic IO.Ref.modify calls -> 4 + 1600 = 1604, zero lost updates
+    const n_workers = 8;
+    var workers: [n_workers]std.Thread = undefined;
+    for (0..n_workers) |i| {
+        workers[i] = try std.Thread.spawn(.{}, bumpWorker, .{200});
+    }
+    for (0..n_workers) |i| {
+        workers[i].join();
+    }
+    try std.testing.expectEqual(@as(u64, 4 + n_workers * 200), callGetCounter());
+    // Side-effect initialize ran strictly ONCE across all threads
+    try std.testing.expectEqual(@as(u32, 1), callGetInitRuns());
+
+    // M2: 100 short-lived threads touching 20,000-element bigTable WITHOUT calling finalize
+    // First warm once and capture persistent count; 100 more short-lived threads must add ZERO persistent objects!
+    try std.testing.expectEqual(@as(u64, 301), gen.mt_lookup(100));
+    const persistent_after_first = rt.object.g_persistent_objs.items.len;
+
+    var i: u32 = 0;
+    while (i < 100) : (i += 1) {
+        var val: u64 = 0;
+        var t = try std.Thread.spawn(.{}, shortLivedLookupWorker, .{ i, &val });
+        t.join();
+        try std.testing.expectEqual(@as(u64, @as(u64, i) * 3 + 1), val);
+    }
+    try std.testing.expectEqual(persistent_after_first, rt.object.g_persistent_objs.items.len);
+
+    // N1: 8 concurrent threads x 250 pushes into shared IO.Ref (Array Nat) -> 2000 elements,
+    // ZERO entries added to g_persistent_objs (old arrays reclaimed immediately via negative MT RC) and zero leaks!
+    const arrPushWorker = struct {
+        fn run(tid: u64) void {
+            var k: u64 = 0;
+            while (k < 250) : (k += 1) {
+                const res = gen.l_mtArrPush(tid * 1000 + k);
+                std.debug.assert(rt.ioResultIsOk(res));
+                rt.dec(res);
+            }
+        }
+    }.run;
+    var arr_workers: [8]std.Thread = undefined;
+    for (0..8) |t_idx| {
+        arr_workers[t_idx] = try std.Thread.spawn(.{}, arrPushWorker, .{@as(u64, t_idx)});
+    }
+    for (0..8) |t_idx| {
+        arr_workers[t_idx].join();
+    }
+    const sz_res = gen.l_mtArrSize();
+    try std.testing.expect(rt.ioResultIsOk(sz_res));
+    try std.testing.expectEqual(@as(u64, 8 * 250), rt.unboxUint64(rt.ioResultGetValue(sz_res)));
+    rt.dec(sz_res);
+    try std.testing.expectEqual(persistent_after_first, rt.object.g_persistent_objs.items.len);
+}
+'@
+    WriteUtf8NoBom $mtStateTestPath $mtStateZigSrc
+    Push-Location $mtStateOut
+    $rMtStateTest = Invoke-Native $zig @("test", "--dep", "lean_rt", "--dep", "generated", "-Mroot=mt_state_test.zig", "-Mlean_rt=../../../runtime/src/lean_rt.zig", "--dep", "lean_rt", "-Mgenerated=generated.zig")
+    if ($rMtStateTest.ExitCode -eq 0) {
+        Pass "15_mt_shared_state: process-shared IO.Ref + MT RC immediate reclaim + 100 short-lived threads zero leak (M1, M2, N1)"
+    } else { Fail "15_mt_shared_state test failed:`n$($rMtStateTest.Output)" }
+
+    # N1 memory regression check: 8,000 pushes into shared IO.Ref (Array Nat) must stay << 64 MB (was 366 MB before N1!)
+    $n1ExePath = "$mtStateOut\n1_mem_exe.zig"
+    $n1ExeSrc = @'
+const rt = @import("lean_rt");
+const gen = @import("generated");
+pub fn main() u8 {
+    defer rt.deinit();
+    if (!gen.initModule()) return 1;
+    const res = gen.l_mtArrPushN(8000);
+    if (!rt.ioResultIsOk(res)) { rt.dec(res); return 2; }
+    const sz = rt.unboxUint64(rt.ioResultGetValue(res));
+    rt.dec(res);
+    return if (sz == 8000) 0 else 3;
+}
+'@
+    WriteUtf8NoBom $n1ExePath $n1ExeSrc
+    $rN1Build = Invoke-Native $zig @("build-exe", "-O", "ReleaseSafe", "--dep", "lean_rt", "--dep", "generated", "-Mroot=n1_mem_exe.zig", "-Mlean_rt=../../../runtime/src/lean_rt.zig", "--dep", "lean_rt", "-Mgenerated=generated.zig", "-femit-bin=n1_mem.exe")
+    if ($rN1Build.ExitCode -eq 0) {
+        $pN1 = Start-Process -FilePath "$mtStateOut\n1_mem.exe" -NoNewWindow -PassThru `
+            -RedirectStandardOutput "$mtStateOut\n1.stdout" -RedirectStandardError "$mtStateOut\n1.stderr"
+        $null = $pN1.Handle
+        $peakN1 = [int64]0
+        while (-not $pN1.HasExited) {
+            try {
+                $pN1.Refresh()
+                if ($pN1.PrivateMemorySize64 -gt $peakN1) { $peakN1 = $pN1.PrivateMemorySize64 }
+            } catch {}
+            Start-Sleep -Milliseconds 10
+        }
+        $pN1.WaitForExit()
+        $peakN1MB = [math]::Round($peakN1 / 1MB, 1)
+        if ($pN1.ExitCode -eq 0 -and $peakN1 -lt (64 * 1024 * 1024)) {
+            Pass "N1: 8,000 shared IO.Ref Array.push peak PrivateMemory=${peakN1MB} MB < 64 MB (was 366 MB)"
+        } else {
+            Fail "N1 memory check failed: exit=$($pN1.ExitCode) peak=${peakN1MB} MB"
+        }
+    } else { Fail "N1 exe build failed:`n$($rN1Build.Output)" }
+
+    # N2 negative test: calling lean_rt_finalize() while another thread is inside an exported Lean call must fail loudly!
+    $n2ExePath = "$mtStateOut\n2_finalize_race.zig"
+    $n2ExeSrc = @'
+const std = @import("std");
+const rt = @import("lean_rt");
+const gen = @import("generated");
+
+var worker_entered: std.atomic.Value(bool) = .init(false);
+
+fn busyWorker() void {
+    worker_entered.store(true, .release);
+    // Spin inside exported Lean function so g_active_calls >= 1 while main calls finalize
+    _ = gen.mt_slow_spin(400_000_000);
+}
+
+pub fn main() u8 {
+    _ = gen.lean_rt_initialize();
+    const t = std.Thread.spawn(.{}, busyWorker, .{}) catch return 2;
+    while (!worker_entered.load(.acquire)) {
+        std.atomic.spinLoopHint();
+    }
+    // Wait until the worker actually enters the C ABI wrapper (g_active_calls >= 1)
+    while (@atomicLoad(u32, &rt.object.g_active_calls, .acquire) == 0) {
+        std.atomic.spinLoopHint();
+    }
+    // Must panic loudly with "lean_rt_finalize() called while 1 Lean call(s) are still running"
+    gen.lean_rt_finalize();
+    t.join();
+    return 0;
+}
+'@
+    WriteUtf8NoBom $n2ExePath $n2ExeSrc
+    $rN2Build = Invoke-Native $zig @("build-exe", "-O", "ReleaseSafe", "--dep", "lean_rt", "--dep", "generated", "-Mroot=n2_finalize_race.zig", "-Mlean_rt=../../../runtime/src/lean_rt.zig", "--dep", "lean_rt", "-Mgenerated=generated.zig", "-femit-bin=n2_finalize_race.exe")
+    if ($rN2Build.ExitCode -eq 0) {
+        $pN2 = Start-Process -FilePath "$mtStateOut\n2_finalize_race.exe" -NoNewWindow -Wait -PassThru `
+            -RedirectStandardOutput "$mtStateOut\n2.stdout" -RedirectStandardError "$mtStateOut\n2.stderr"
+        $n2Err = ReadNormalizedFile "$mtStateOut\n2.stderr"
+        if ($pN2.ExitCode -ne 0 -and ($n2Err -match "lean_rt_finalize\(\) called while \d+ Lean call\(s\) are still running")) {
+            Pass "N2: lean_rt_finalize() while worker active fails loudly instead of UAF"
+        } else {
+            Fail "N2 negative check failed: exit=$($pN2.ExitCode) stderr='$n2Err'"
+        }
+    } else { Fail "N2 exe build failed:`n$($rN2Build.Output)" }
+
+    # O2 negative test: Zig host calling `gen.l_*` directly wrapped in `rt.CallGuard` catches concurrent `rt.deinit()`!
+    $o2ExePath = "$mtStateOut\o2_callguard_race.zig"
+    $o2ExeSrc = @'
+const std = @import("std");
+const rt = @import("lean_rt");
+const gen = @import("generated");
+
+var worker_entered: std.atomic.Value(bool) = .init(false);
+
+fn directZigWorker() void {
+    const guard = rt.CallGuard.enter();
+    defer guard.leave();
+    worker_entered.store(true, .release);
+    _ = gen.l_mtSlowSpin(400_000_000);
+}
+
+pub fn main() u8 {
+    if (!gen.initModule()) return 2;
+    const t = std.Thread.spawn(.{}, directZigWorker, .{}) catch return 3;
+    while (!worker_entered.load(.acquire)) {
+        std.atomic.spinLoopHint();
+    }
+    rt.deinit();
+    t.join();
+    return 0;
+}
+'@
+    WriteUtf8NoBom $o2ExePath $o2ExeSrc
+    $rO2Build = Invoke-Native $zig @("build-exe", "-O", "ReleaseSafe", "--dep", "lean_rt", "--dep", "generated", "-Mroot=o2_callguard_race.zig", "-Mlean_rt=../../../runtime/src/lean_rt.zig", "--dep", "lean_rt", "-Mgenerated=generated.zig", "-femit-bin=o2_callguard_race.exe")
+    if ($rO2Build.ExitCode -eq 0) {
+        $pO2 = Start-Process -FilePath "$mtStateOut\o2_callguard_race.exe" -NoNewWindow -Wait -PassThru `
+            -RedirectStandardOutput "$mtStateOut\o2.stdout" -RedirectStandardError "$mtStateOut\o2.stderr"
+        $o2Err = ReadNormalizedFile "$mtStateOut\o2.stderr"
+        if ($pO2.ExitCode -ne 0 -and ($o2Err -match "lean_rt_finalize\(\) called while \d+ Lean call\(s\) are still running")) {
+            Pass "O2: rt.CallGuard protects direct Zig gen.l_* calls against concurrent rt.deinit()"
+        } else {
+            Fail "O2 CallGuard check failed: exit=$($pO2.ExitCode) stderr='$o2Err'"
+        }
+    } else { Fail "O2 exe build failed:`n$($rO2Build.Output)" }
+
+    # M4: Concurrent `IO.println` to real redirected file across 8 threads (400 lines, zero interleaving)
+    $mtPrintMainPath = "$mtStateOut\mt_println_exe.zig"
+    $mtPrintSrc = @"
+const std = @import("std");
+const rt = @import("lean_rt");
+const gen = @import("generated");
+
+fn printWorker(tid: u32) void {
+    var i: u32 = 0;
+    while (i < 50) : (i += 1) {
+        const res = gen.l_mtPrintln(tid, i);
+        rt.dec(res);
+    }
+}
+
+pub fn main() u8 {
+    defer rt.deinit();
+    if (!gen.initModule()) return 1;
+    var threads: [8]std.Thread = undefined;
+    for (0..8) |t| {
+        threads[t] = std.Thread.spawn(.{}, printWorker, .{@as(u32, @intCast(t))}) catch return 2;
+    }
+    for (0..8) |t| {
+        threads[t].join();
+    }
+    return 0;
+}
+"@
+    WriteUtf8NoBom $mtPrintMainPath $mtPrintSrc
+    $rPrintBuild = Invoke-Native $zig @("build-exe", "-O", "ReleaseSafe", "--dep", "lean_rt", "--dep", "generated", "-Mroot=mt_println_exe.zig", "-Mlean_rt=../../../runtime/src/lean_rt.zig", "--dep", "lean_rt", "-Mgenerated=generated.zig", "-femit-bin=mt_println.exe")
+    if ($rPrintBuild.ExitCode -eq 0) {
+        $pPrint = Start-Process -FilePath "$mtStateOut\mt_println.exe" -NoNewWindow -Wait -PassThru `
+            -RedirectStandardOutput "$mtStateOut\mt_println.stdout" -RedirectStandardError "$mtStateOut\mt_println.stderr"
+        $pOut = ReadNormalizedFile "$mtStateOut\mt_println.stdout"
+        $pErr = ReadNormalizedFile "$mtStateOut\mt_println.stderr"
+        $lines = @($pOut -split "`n" | Where-Object { $_.Trim() -ne "" })
+        $badLines = @($lines | Where-Object { $_ -notmatch "^tid=[0-7] iter=\d+$" })
+        if ($pPrint.ExitCode -eq 0 -and $pErr -ceq "" -and $lines.Count -eq 400 -and $badLines.Count -eq 0) {
+            Pass "15_mt_shared_state: 8-thread concurrent IO.println redirected to file -> 400 intact lines (M4, M7)"
+        } else {
+            Fail "15_mt_shared_state concurrent println failed: exit=$($pPrint.ExitCode) lines=$($lines.Count) bad=$($badLines.Count) err='$pErr'"
+        }
+    } else { Fail "15_mt_shared_state println build failed:`n$($rPrintBuild.Output)" }
+    Pop-Location
+} else { Fail "15_mt_shared_state emit failed:`n$($rMtStateEmit.Output)" }
+
+# Verify O1 end-to-end (16_thunk_mt_deinit.lean): persistent Thunk & global holding MT Array from shared IO.Ref
+# Must pass GPA zero-leak test, ReleaseSafe native run (no segfault on deinit!), and WASM!
+$o1Lean = "$root\tests\cases\16_thunk_mt_deinit.lean"
+$o1Out = "$root\tests\out\16_thunk_mt_deinit"
+$rO1Emit = Invoke-Native $lake @("exe", "lean2zig", $o1Lean, "-o", $o1Out, "--emit-project", "--runtime-path", "../../../runtime/src/lean_rt.zig")
+if ($rO1Emit.ExitCode -eq 0) {
+    Push-Location $o1Out
+    $rO1Leak = Invoke-Native $zig @("build", "test")
+    if ($rO1Leak.ExitCode -eq 0) {
+        Pass "16_thunk_mt_deinit zero-leak & zero-double-free gate (std.testing.allocator) (O1)"
+    } else { Fail "16_thunk_mt_deinit leak test failed:`n$($rO1Leak.Output)" }
+
+    $rO1Rel = Invoke-Native $zig @("build", "-Doptimize=ReleaseSafe")
+    if ($rO1Rel.ExitCode -eq 0) {
+        $pO1 = Start-Process -FilePath "$o1Out\zig-out\bin\lean_app.exe" -NoNewWindow -Wait -PassThru `
+            -RedirectStandardOutput "$o1Out\rel.stdout" -RedirectStandardError "$o1Out\rel.stderr"
+        $o1Std = ReadNormalizedFile "$o1Out\rel.stdout"
+        $o1Err = ReadNormalizedFile "$o1Out\rel.stderr"
+        if ($pO1.ExitCode -eq 0 -and $o1Std -ceq "useT=4 saved10=40 after=1" -and $o1Err -ceq "") {
+            Pass "16_thunk_mt_deinit ReleaseSafe clean exit & exact output (no segfault on deinit) (O1)"
+        } else { Fail "16_thunk_mt_deinit ReleaseSafe mismatch: exit=$($pO1.ExitCode) out='$o1Std' err='$o1Err'" }
+    } else { Fail "16_thunk_mt_deinit ReleaseSafe build failed:`n$($rO1Rel.Output)" }
+
+    $rO1Wasm = Invoke-Native $zig @("build", "-Dtarget=wasm32-freestanding", "-Doptimize=ReleaseSmall")
+    if ($rO1Wasm.ExitCode -eq 0) {
+        Pass "16_thunk_mt_deinit wasm32-freestanding built ($((Get-Item 'zig-out\bin\lean_app.wasm').Length) bytes)"
+    } else { Fail "16_thunk_mt_deinit wasm build failed:`n$($rO1Wasm.Output)" }
+    Pop-Location
+} else { Fail "16_thunk_mt_deinit emit failed:`n$($rO1Emit.Output)" }
+
 if (Get-Command node -ErrorAction SilentlyContinue) {
     Write-Host "`n=== Step 6: Live WebAssembly Execution + Byte-for-Byte stdout/stderr Diff (Node V8, zero imports) ===" -ForegroundColor Cyan
     $rootFwd = $root.Replace('\', '/')
@@ -554,6 +969,17 @@ async function run() {
   }
   const w14 = await load('tests/out/14_csimp_tailrec/zig-out/bin/lean_app.wasm');
   if (w14.lean_csimp_sum(1000000) !== 500000500000n) throw new Error('14_csimp_tailrec WASM export failed');
+
+  // Verify 16_thunk_mt_deinit in WASM
+  const w16 = await load('tests/out/16_thunk_mt_deinit/zig-out/bin/lean_app.wasm');
+  w16.lean_rt_capture_start();
+  const code16 = w16.lean_wasm_main();
+  const out16 = norm(readMem(w16, w16.lean_rt_stdout_ptr(), w16.lean_rt_stdout_len()));
+  const err16 = norm(readMem(w16, w16.lean_rt_stderr_ptr(), w16.lean_rt_stderr_len()));
+  w16.lean_rt_capture_stop();
+  if (code16 !== 0 || out16 !== 'useT=4 saved10=40 after=1' || err16 !== '') {
+    throw new Error('16_thunk_mt_deinit WASM mismatch: code=' + code16 + ' out=' + out16 + ' err=' + err16);
+  }
 
   const w1 = await load('tests/out/01_adt_recursion/zig-out/bin/lean_app.wasm');
   if (w1.lean_add_u64(10000000000n, 23456789012n) !== 33456789012n) throw new Error('lean_add_u64 failed');
