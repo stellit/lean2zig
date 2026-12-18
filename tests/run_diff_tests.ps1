@@ -114,7 +114,9 @@ $cases = @(
     @{ Name = "09_uncaught_exception"; Args = @(); ExpectExit = 1; LeakGate = $false },
     @{ Name = "10_json_and_strings"; Args = @(); ExpectExit = 0; LeakGate = $true },
     @{ Name = "11_ref_cycle"; Args = @(); ExpectExit = 0; LeakGate = $false },
-    @{ Name = "14_csimp_tailrec"; Args = @(); ExpectExit = 0; LeakGate = $true }
+    @{ Name = "14_csimp_tailrec"; Args = @(); ExpectExit = 0; LeakGate = $true },
+    @{ Name = "17_scalars_math"; Args = @(); ExpectExit = 0; LeakGate = $true },
+    @{ Name = "18_containers_closures_misc"; Args = @(); ExpectExit = 0; LeakGate = $true }
 )
 
 foreach ($c in $cases) {
@@ -931,6 +933,8 @@ async function run() {
     { name: '10_json_and_strings', expectExit: 0, noArgsRef: false },
     { name: '11_ref_cycle', expectExit: 0, noArgsRef: false },
     { name: '14_csimp_tailrec', expectExit: 0, noArgsRef: false },
+    { name: '17_scalars_math', expectExit: 0, noArgsRef: false },
+    { name: '18_containers_closures_misc', expectExit: 0, noArgsRef: false },
   ];
   for (const c of mainCases) {
     const exp = await load('tests/out/' + c.name + '/zig-out/bin/lean_app.wasm');
@@ -1021,7 +1025,7 @@ run().catch(e => { console.error(e); process.exit(1); });
     WriteUtf8NoBom $wasmVerifyPath $wasmVerifyJs
     $rNode = Invoke-Native "node" @($wasmVerifyPath)
     if ($rNode.ExitCode -eq 0) {
-        Pass "Live WASM byte-for-byte stdout+stderr diff across ALL 10 main cases + C ABI status/alloc/free/NULL/String round-trip"
+        Pass "Live WASM byte-for-byte stdout+stderr diff across ALL 12 main cases + C ABI status/alloc/free/NULL/String round-trip"
     } else {
         Fail "Live WASM execution failed:`n$($rNode.Output)"
     }

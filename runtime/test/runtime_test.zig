@@ -2,6 +2,10 @@ const std = @import("std");
 const builtin = @import("builtin");
 const rt = @import("lean_rt");
 
+comptime {
+    _ = @import("runtime_coverage_test.zig");
+}
+
 test "Perceus RC, deep list iterative free, and persistent registry zero-leak" {
     rt.init(std.testing.allocator);
     defer rt.deinit();
@@ -203,7 +207,7 @@ test "Code review P0/P1/P3 runtime regressions: UTF-8 boundaries, NaN toBits, ex
     rt.init(std.testing.allocator);
     defer rt.deinit();
 
-    // 1. UTF-8 boundary checks on "a紫b微c" (bytes: a(0) 紫(1..4) b(4) 微(5..8) c(8), len=9)
+    // 1. UTF-8 boundary checks on 3-byte CJK chars (bytes: 'a'(0) U+7D2B(1..4) 'b'(4) U+5FAE(5..8) 'c'(8), len=9)
     const s = rt.mkString("a紫b微c");
     defer rt.dec(s);
     try std.testing.expectEqual(@as(u8, 1), rt.stringIsValidPos(s, rt.box(0)));

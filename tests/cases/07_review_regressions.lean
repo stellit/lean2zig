@@ -8,7 +8,7 @@ def main (args : List String) : IO Unit := do
   IO.println s!"args={args}"
 
   -- P0 #1: UTF-8 raw position boundaries on multibyte Chinese string
-  let s := "a紫b微c" -- bytes: a(0) 紫(1,2,3) b(4) 微(5,6,7) c(8), total 9
+  let s := "a紫b微c" -- bytes: 'a'(0) U+7D2B(1,2,3) 'b'(4) U+5FAE(5,6,7) 'c'(8), total 9
   IO.println s!"raw.get(2)={(String.Pos.Raw.get s ⟨2⟩).toNat}"
   IO.println s!"raw.get!(2)={(String.Pos.Raw.get! s ⟨2⟩).toNat}"
   IO.println s!"raw.get(99)={(String.Pos.Raw.get s ⟨99⟩).toNat}"
